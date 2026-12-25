@@ -1,0 +1,23 @@
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    restart: unless-stopped
+    ports:
+      - "1935:1935"
+    volumes:
+      - ./server/mediamtx.yml:/mediamtx.yml:ro
+
+  compositor:
+    build: ./server
+    restart: unless-stopped
+    depends_on:
+      - mediamtx
+    environment:
+      PORT: 8787
+      BTATS_COMPOSITOR_TOKEN: ${BTATS_COMPOSITOR_TOKEN:?Set BTATS_COMPOSITOR_TOKEN in .env}
+      BTATS_INPUT_URL: rtmp://mediamtx:1935/live/btats
+      CANVAS_WIDTH: 1080
+      CANVAS_HEIGHT: 1920
+      FPS: 10
+    ports:
+      - "8787:8787"
