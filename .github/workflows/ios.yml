@@ -1,0 +1,447 @@
+name: Build unsigned iOS app
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - name: Set bundle identifier
+        run: node -e "const f=require('fs'),j=JSON.parse(f.readFileSync('app.json'));j.expo.ios.bundleIdentifier='com.btats.live';j.expo.autolinking={...j.expo.autolinking,nativeModulesDir:'./modules'};j.expo.ios.infoPlist={...j.expo.ios.infoPlist,UIBackgroundModes:['audio']};f.writeFileSync('app.json',JSON.stringify(j))"
+      - name: Add stream screen inside the app
+        run: |
+          mkdir -p src modules/btats-stream/ios
+          cat > src/StreamPanel.tsx <<'TSX'
+          import { requireOptionalNativeModule } from 'expo';
+          import { useState } from 'react';
+          import { Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+          import { loadLayout } from './storage';
+
+          type NativeStream = { start(url: string, key: string, alert: string, box: number[]): Promise<void> };
+          const native = requireOptionalNativeModule<NativeStream>('BtatsStream');
+
+          export default function StreamPanel() {
+            const [open, setOpen] = useState(false);
+            const [api, setApi] = useState('');
+            const [token, setToken] = useState('');
+            const [ingestUrl, setIngestUrl] = useState('');
+            const [ingestKey, setIngestKey] = useState('btats');
+            const [outputUrl, setOutputUrl] = useState('');
+            const [outputKey, setOutputKey] = useState('');
+            const [busy, setBusy] = useState(false);
+
+            const start = async () => {
+              if (!api.trim() || !token.trim() || !/^rtmps?:\/\/\S+$/i.test(ingestUrl.trim()) || !ingestKey.trim() ||
+                  !/^rtmps?:\/\/\S+$/i.test(outputUrl.trim()) || !outputKey.trim()) {
+                Alert.alert('راجع إعدادات البث', 'أدخل رابط API والتوكن ورابط استقبال البث ومفتاحه، ثم رابط TikTok ومفتاحه.');
+                return;
+              }
+              if (!native) { Alert.alert('البث غير متاح', 'ابنِ نسخة iOS من GitHub Actions أولاً.'); return; }
+              setBusy(true);
+              try {
+                const sources = await loadLayout();
+                const base = api.trim().replace(/\/$/, '');
+                const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token.trim()}` };
+                const configured = await fetch(`${base}/configure`, {
+                  method: 'POST', headers,
+                  body: JSON.stringify({ outputUrl: outputUrl.trim(), outputKey: outputKey.trim(), width: 1080, height: 1920, sources }),
+                });
+                const configResult = await configured.json();
+                if (!configured.ok) throw new Error(configResult.error || 'تعذر إعداد الـ Compositor');
+                const started = await fetch(`${base}/start`, { method: 'POST', headers });
+                const startResult = await started.json();
+                if (!started.ok) throw new Error(startResult.error || 'تعذر تشغيل الـ Compositor');
+                await native.start(ingestUrl.trim(), ingestKey.trim(), '', []);
+                Alert.alert('تم تجهيز البث', 'ابدأ Broadcast من نافذة iOS. انتظر اتصال الهاتف بالسيرفر ثم سيبدأ تمرير البث إلى TikTok.');
+              } catch (e) {
+                Alert.alert('البث مبدأش', String(e));
+              } finally { setBusy(false); }
+            };
+
+            const field = { style: styles.input, autoCapitalize: 'none' as const, autoCorrect: false, placeholderTextColor: '#7d8794' };
+            return (
+              <View style={styles.panel}>
+                <Pressable style={styles.button} onPress={() => setOpen((v) => !v)}>
+                  <Text style={styles.buttonText}>{open ? 'إغلاق إعدادات البث' : 'إعداد البث إلى TikTok'}</Text>
+                </Pressable>
+                {open && <>
+                  <Text style={styles.label}>Compositor API URL</Text>
+                  <TextInput {...field} value={api} onChangeText={setApi} placeholder="https://your-server.example" />
+                  <Text style={styles.label}>Compositor Token</Text>
+                  <TextInput {...field} value={token} onChangeText={setToken} placeholder="Private API token" secureTextEntry />
+                  <Text style={styles.label}>Phone RTMP Ingest URL</Text>
+                  <TextInput {...field} value={ingestUrl} onChangeText={setIngestUrl} placeholder="rtmp://your-server:1935/live" />
+                  <TextInput {...field} value={ingestKey} onChangeText={setIngestKey} placeholder="Ingest key (default: btats)" />
+                  <Text style={styles.label}>TikTok RTMP Server URL</Text>
+                  <TextInput {...field} value={outputUrl} onChangeText={setOutputUrl} placeholder="rtmps://live.tiktok.com/live" />
+                  <Text style={styles.label}>TikTok Stream Key</Text>
+                  <TextInput {...field} value={outputKey} onChangeText={setOutputKey} placeholder="TikTok stream key" secureTextEntry />
+                  <Pressable style={[styles.button, styles.live]} onPress={start} disabled={busy}>
+                    <Text style={styles.buttonText}>{busy ? 'جاري التجهيز…' : 'جهّز وابدأ البث'}</Text>
+                  </Pressable>
+                </>}
+              </View>
+            );
+          }
+
+          const styles = StyleSheet.create({
+            panel: { alignSelf: 'stretch', paddingHorizontal: 16, gap: 7, marginBottom: 8 },
+            input: { color: '#fff', backgroundColor: '#242c39', borderRadius: 8, padding: 10 },
+            label: { color: '#cbd5e1', fontSize: 12, marginTop: 3 },
+            button: { backgroundColor: '#37d6c4', borderRadius: 8, padding: 10, alignItems: 'center' },
+            live: { backgroundColor: '#ff5c6f' },
+            buttonText: { fontWeight: '700', color: '#0d2b28' },
+          });
+          TSX
+          cat > modules/btats-stream/package.json <<'PKG'
+          { "name": "btats-stream", "version": "1.0.0", "private": true, "main": "index.ts" }
+          PKG
+          cat > modules/btats-stream/expo-module.config.json <<'JSON'
+          { "platforms": ["apple"], "apple": { "modules": ["BtatsStreamModule"] } }
+          JSON
+          cat > modules/btats-stream/ios/BtatsStream.podspec <<'SPEC'
+          Pod::Spec.new do |s|
+            s.name = 'BtatsStream'
+            s.version = '1.0.0'
+            s.summary = 'Starts the screen broadcast'
+            s.license = 'MIT'
+            s.author = 'btats'
+            s.homepage = 'https://github.com/btats1/live'
+            s.source = { :git => 'https://github.com/btats1/live.git' }
+            s.platforms = { :ios => '16.0' }
+            s.swift_version = '5.9'
+            s.static_framework = true
+            s.dependency 'ExpoModulesCore'
+            s.source_files = '**/*.swift'
+          end
+          SPEC
+          cat > modules/btats-stream/ios/BtatsStreamModule.swift <<'SWIFT'
+          import ExpoModulesCore
+          import Network
+          import ReplayKit
+          import UIKit
+          import AVFoundation
+          import WebKit
+
+          public class BtatsStreamModule: Module {
+            private var listener: NWListener?
+            private var snapshots: NWListener?
+            private var web: WKWebView?
+            private var silence: AVAudioPlayer?
+
+            private func listen(_ port: NWEndpoint.Port, _ handler: @escaping (NWConnection) -> Void) throws -> NWListener {
+              let params = NWParameters.tcp
+              params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+              params.allowLocalEndpointReuse = true
+              let server = try NWListener(using: params)
+              server.newConnectionHandler = { client in
+                client.start(queue: .main)
+                handler(client)
+              }
+              server.start(queue: .main)
+              return server
+            }
+
+            private func reply(_ client: NWConnection, _ data: Data?) {
+              client.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+            }
+
+            // A silent looping sound keeps the app running while the game is in front.
+            private func keepAlive() throws {
+              let session = AVAudioSession.sharedInstance()
+              try session.setCategory(.playback, options: [.mixWithOthers])
+              try session.setActive(true)
+              var wav = Data()
+              func text(_ t: String) { wav.append(contentsOf: Array(t.utf8)) }
+              func num(_ v: UInt32, _ bytes: Int) { for i in 0..<bytes { wav.append(UInt8((v >> (8 * UInt32(i))) & 255)) } }
+              text("RIFF"); num(16036, 4); text("WAVEfmt "); num(16, 4); num(1, 2); num(1, 2)
+              num(8000, 4); num(16000, 4); num(2, 2); num(16, 2); text("data"); num(16000, 4)
+              wav.append(Data(count: 16000))
+              silence = try AVAudioPlayer(data: wav)
+              silence?.numberOfLoops = -1
+              silence?.play()
+            }
+
+            private func loadAlert(_ address: String) {
+              web?.removeFromSuperview()
+              web = nil
+              guard let url = URL(string: address), !address.isEmpty else { return }
+              let config = WKWebViewConfiguration()
+              config.allowsInlineMediaPlayback = true
+              config.mediaTypesRequiringUserActionForPlayback = []
+              let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
+              view.isOpaque = false
+              view.backgroundColor = .clear
+              view.scrollView.backgroundColor = .clear
+              let window = UIApplication.shared.connectedScenes
+                .compactMap { ($0 as? UIWindowScene)?.windows.first { $0.isKeyWindow } }.first
+              window?.insertSubview(view, at: 0)
+              view.load(URLRequest(url: url))
+              web = view
+            }
+
+            public func definition() -> ModuleDefinition {
+              Name("BtatsStream")
+              AsyncFunction("start") { (url: String, key: String, alert: String, box: [Double]) throws in
+                self.listener?.cancel()
+                self.snapshots?.cancel()
+                try self.keepAlive()
+                self.loadAlert(alert)
+                let payload = Data(([url, key] + box.map { String($0) }).joined(separator: "\n").utf8)
+                self.listener = try self.listen(48765) { client in self.reply(client, payload) }
+                self.snapshots = try self.listen(48766) { client in
+                  guard let web = self.web else { client.cancel(); return }
+                  let config = WKSnapshotConfiguration()
+                  config.snapshotWidth = 400
+                  config.afterScreenUpdates = false
+                  web.takeSnapshot(with: config) { image, _ in self.reply(client, image?.pngData()) }
+                }
+                let picker = RPSystemBroadcastPickerView(frame: .zero)
+                if let plugins = Bundle.main.builtInPlugInsURL {
+                  picker.preferredExtension = Bundle(url: plugins.appendingPathComponent("Broadcast.appex"))?.bundleIdentifier
+                }
+                picker.showsMicrophoneButton = true
+                for case let button as UIButton in picker.subviews {
+                  button.sendActions(for: .allTouchEvents)
+                }
+              }.runOnQueue(.main)
+            }
+          }
+          SWIFT
+          node -e "const f=require('fs');let a=f.readFileSync('App.tsx','utf8');a=\"import StreamPanel from './src/StreamPanel';\\n\"+a.replace(/(<Text style=\\{styles\\.title\\}>.*<\\/Text>)/,'\$1<StreamPanel />');if(!a.includes('<StreamPanel />'))process.exit(1);f.writeFileSync('App.tsx',a)"
+      - run: npx expo prebuild --platform ios
+      - name: Add screen broadcast extension
+        run: |
+          mkdir -p ios/Broadcast
+          cat > ios/Broadcast/SampleHandler.swift <<'SWIFT'
+          import CoreImage
+          import CoreMedia
+          import HaishinKit
+          import Network
+          import ReplayKit
+          import UIKit
+          import VideoToolbox
+
+          class SampleHandler: RPBroadcastSampleHandler {
+            private let connection = RTMPConnection()
+            private lazy var stream = RTMPStream(connection: connection)
+            private let rotator = VideoRotator()
+
+            private var key = ""
+            private var link: NWConnection?
+            private let ci = CIContext(options: [.cacheIntermediates: false])
+            private let lock = NSLock()
+            private var overlay: CIImage?
+            private var overlayAt = Date.distantPast
+            private var box: [Double] = []
+            private var timer: DispatchSourceTimer?
+            private var busy = false
+            private var pool: CVPixelBufferPool?
+            private var poolSize = CGSize.zero
+
+            private func startPolling() {
+              let timer = DispatchSource.makeTimerSource(queue: .main)
+              timer.schedule(deadline: .now(), repeating: .milliseconds(250))
+              timer.setEventHandler { [weak self] in self?.fetch() }
+              timer.resume()
+              self.timer = timer
+            }
+
+            private func fetch() {
+              if busy { return }
+              busy = true
+              let client = NWConnection(host: "127.0.0.1", port: 48766, using: .tcp)
+              var data = Data()
+              var done = false
+              func finish() {
+                if done { return }
+                done = true
+                client.cancel()
+                busy = false
+                guard let image = CIImage(data: data) else { return }
+                lock.lock(); overlay = image; overlayAt = Date(); lock.unlock()
+              }
+              func read() {
+                client.receive(minimumIncompleteLength: 1, maximumLength: 65536) { part, _, complete, error in
+                  if let part { data.append(part) }
+                  if complete || error != nil { finish() } else { read() }
+                }
+              }
+              read()
+              client.start(queue: .main)
+              DispatchQueue.main.asyncAfter(deadline: .now() + 1) { finish() }
+            }
+
+            private func compose(_ sample: CMSampleBuffer) -> CMSampleBuffer {
+              lock.lock(); let image = overlay; let at = overlayAt; lock.unlock()
+              guard box.count == 4, let image, Date().timeIntervalSince(at) < 3,
+                    let source = CMSampleBufferGetImageBuffer(sample) else { return sample }
+              var base = CIImage(cvPixelBuffer: source)
+              let shrink = min(1, 1280 / base.extent.width)
+              base = base.transformed(by: CGAffineTransform(scaleX: shrink, y: shrink))
+              let size = CGSize(width: Int(base.extent.width) & ~1, height: Int(base.extent.height) & ~1)
+              let boxW = CGFloat(box[2]) * size.width, boxH = CGFloat(box[3]) * size.height
+              let fit = min(boxW / image.extent.width, boxH / image.extent.height)
+              let left = CGFloat(box[0]) * size.width, top = size.height - CGFloat(box[1]) * size.height
+              let placed = image
+                .transformed(by: CGAffineTransform(scaleX: fit, y: fit))
+                .transformed(by: CGAffineTransform(translationX: left + (boxW - image.extent.width * fit) / 2,
+                                                   y: top - (boxH + image.extent.height * fit) / 2))
+              let result = placed.composited(over: base)
+              if size != poolSize {
+                let attributes: [CFString: Any] = [
+                  kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                  kCVPixelBufferWidthKey: Int(size.width), kCVPixelBufferHeightKey: Int(size.height),
+                  kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()]
+                CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool)
+                poolSize = size
+              }
+              var buffer: CVPixelBuffer?
+              guard let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess,
+                    let buffer else { return sample }
+              ci.render(result, to: buffer)
+              var timing = CMSampleTimingInfo()
+              CMSampleBufferGetSampleTimingInfo(sample, at: 0, timingInfoOut: &timing)
+              var format: CMVideoFormatDescription?
+              CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format)
+              guard let format else { return sample }
+              var output: CMSampleBuffer?
+              CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer, formatDescription: format,
+                                                       sampleTiming: &timing, sampleBufferOut: &output)
+              return output ?? sample
+            }
+
+            override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+              stream.isMultiTrackAudioMixingEnabled = true
+              stream.audioMixerSettings.tracks[1] = .default
+              stream.audioMixerSettings.mainTrack = 1  // game audio drives the mix, mic is added on top
+              stream.videoSettings.videoSize = CGSize(width: 1080, height: 1920)
+              stream.videoSettings.scalingMode = .letterbox
+              stream.videoSettings.bitRate = 4_000_000
+              stream.videoSettings.profileLevel = kVTProfileLevel_H264_Baseline_AutoLevel as String
+              connection.addEventListener(.rtmpStatus, selector: #selector(onStatus), observer: self)
+              let link = NWConnection(host: "127.0.0.1", port: 48765, using: .tcp)
+              self.link = link
+              link.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, _ in
+                guard let self else { return }
+                let saved = String(data: data ?? Data(), encoding: .utf8)?.components(separatedBy: "\n") ?? []
+                guard saved.count == 2 || saved.count == 6 else { return }
+                self.box = saved.dropFirst(2).compactMap { Double($0) }
+                if self.box.count == 4 { self.startPolling() }
+                self.key = saved[1]
+                self.connection.connect(saved[0])
+              }
+              link.start(queue: .main)
+              DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, self.key.isEmpty else { return }
+                self.finishBroadcastWithError(NSError(domain: "btats", code: 2, userInfo: [
+                  NSLocalizedFailureReasonErrorKey: "الكود موصلش. ابدأ البث من زرار التطبيق، واستنى جواه لحد ما العد يخلص."
+                ]))
+              }
+            }
+
+            override func broadcastFinished() {
+              timer?.cancel()
+              stream.close()
+              connection.close()
+            }
+
+            override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with type: RPSampleBufferType) {
+              switch type {
+              case .video:
+                var frame = sampleBuffer
+                if case .success(let rotated) = rotator.rotate(buffer: sampleBuffer) { frame = rotated }
+                stream.append(compose(frame))
+              case .audioMic: stream.append(sampleBuffer, track: 0)
+              case .audioApp: stream.append(sampleBuffer, track: 1)
+              @unknown default: break
+              }
+            }
+
+            @objc private func onStatus(_ notification: Notification) {
+              guard let data = Event.from(notification).data as? ASObject, let code = data["code"] as? String else { return }
+              if code == RTMPConnection.Code.connectSuccess.rawValue {
+                stream.publish(key)
+              } else if code.hasPrefix("NetConnection.Connect.") {
+                finishBroadcastWithError(NSError(domain: "btats", code: 1, userInfo: [
+                  NSLocalizedFailureReasonErrorKey: "الاتصال بالسيرفر فشل أو اتقطع: \(code)"
+                ]))
+              }
+            }
+          }
+          SWIFT
+          cat > ios/Broadcast/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+            <key>CFBundleDisplayName</key><string>BTATS Broadcast</string>
+            <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+            <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+            <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+            <key>CFBundlePackageType</key><string>XPC!</string>
+            <key>CFBundleShortVersionString</key><string>1.0.0</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>NSExtension</key><dict>
+              <key>NSExtensionPointIdentifier</key><string>com.apple.broadcast-services-upload</string>
+              <key>NSExtensionPrincipalClass</key><string>$(PRODUCT_MODULE_NAME).SampleHandler</string>
+              <key>RPBroadcastProcessMode</key><string>RPBroadcastProcessModeSampleBuffer</string>
+            </dict>
+          </dict></plist>
+          PLIST
+          cat > add_target.rb <<'RUBY'
+          require 'xcodeproj'
+          project = Xcodeproj::Project.open(Dir['ios/*.xcodeproj'].reject { |p| p.include?('Pods') }.first)
+          app = project.targets.find { |t| t.product_type == 'com.apple.product-type.application' }
+          ext = project.new_target(:app_extension, 'Broadcast', :ios, '16.0')
+          group = project.main_group.new_group('Broadcast', 'Broadcast')
+          ext.add_file_references([group.new_file('SampleHandler.swift')])
+          ext.add_system_framework('ReplayKit')
+          ext.build_configurations.each do |c|
+            c.build_settings.merge!(
+              'PRODUCT_BUNDLE_IDENTIFIER' => 'com.btats.live.broadcast',
+              'PRODUCT_NAME' => '$(TARGET_NAME)', 'INFOPLIST_FILE' => 'Broadcast/Info.plist',
+              'SWIFT_VERSION' => '5.0', 'SKIP_INSTALL' => 'YES', 'TARGETED_DEVICE_FAMILY' => '1,2')
+          end
+          pkg = project.new(Xcodeproj::Project::Object::XCRemoteSwiftPackageReference)
+          pkg.repositoryURL = 'https://github.com/shogo4405/HaishinKit.swift'
+          pkg.requirement = { 'kind' => 'exactVersion', 'version' => '1.9.9' }
+          project.root_object.package_references << pkg
+          dep = project.new(Xcodeproj::Project::Object::XCSwiftPackageProductDependency)
+          dep.package = pkg
+          dep.product_name = 'HaishinKit'
+          ext.package_product_dependencies << dep
+          link = project.new(Xcodeproj::Project::Object::PBXBuildFile)
+          link.product_ref = dep
+          ext.frameworks_build_phase.files << link
+          app.add_dependency(ext)
+          phase = app.new_copy_files_build_phase('Embed App Extensions')
+          phase.symbol_dst_subfolder_spec = :plug_ins
+          phase.add_file_reference(ext.product_reference).settings = { 'ATTRIBUTES' => ['RemoveHeadersOnCopy'] }
+          app.build_phases.move(phase, app.build_phases.index(app.resources_build_phase) + 1)
+          project.save
+          RUBY
+          ruby add_target.rb
+      - name: Build without signing
+        run: |
+          WS=$(ls -d ios/*.xcworkspace)
+          xcodebuild -workspace "$WS" -scheme "$(basename "$WS" .xcworkspace)" -configuration Release \
+            -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO SWIFT_OPTIMIZATION_LEVEL=-Onone build > xc.log 2>&1 || {
+            # real compiler/linker errors only ("error: " followed by a space), plus the failed steps
+            { grep -E '(^|: )(fatal )?error: ' xc.log | sort -u | head -8
+              grep -A6 'following build commands failed' xc.log | head -7
+            } | while read -r line; do echo "::error::$line"; done
+            tail -n 30 xc.log
+            exit 1
+          }
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/*.app Payload/
+          test -d Payload/*.app/PlugIns/Broadcast.appex
+          zip -qr btats-live.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with: { name: btats-live-ipa, path: btats-live.ipa }
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: build-log, path: xc.log }
